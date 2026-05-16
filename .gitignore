@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+
+db/
+data/
+tmp/
+.tmp/
+
+.DS_Store
