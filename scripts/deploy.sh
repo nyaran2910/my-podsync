@@ -10,6 +10,13 @@ if [[ -f "${ROOT_DIR}/.env" ]]; then
   set +a
 fi
 
+if [[ -f "${ROOT_DIR}/.env.local" ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source "${ROOT_DIR}/.env.local"
+  set +a
+fi
+
 log() {
   printf '[podsync-deploy] %s\n' "$*"
 }
@@ -21,6 +28,10 @@ die() {
 
 need_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "missing command: $1"
+}
+
+has_cmd() {
+  command -v "$1" >/dev/null 2>&1
 }
 
 require_var() {
@@ -51,10 +62,39 @@ cf_success() {
   jq -e '.success == true' >/dev/null
 }
 
+wrangler_cmd() {
+  if has_cmd wrangler; then
+    wrangler "$@"
+  else
+    npx --yes wrangler "$@"
+  fi
+}
+
+discover_cloudflare_account_id() {
+  if [[ -n "${CLOUDFLARE_ACCOUNT_ID:-}" ]]; then
+    return
+  fi
+
+  need_cmd npx
+  CLOUDFLARE_ACCOUNT_ID="$(wrangler_cmd whoami --json | jq -r '.accounts[0].id // empty')"
+  [[ -n "$CLOUDFLARE_ACCOUNT_ID" ]] || die "could not discover Cloudflare account ID from wrangler"
+}
+
 ensure_r2_bucket() {
   require_var CLOUDFLARE_ACCOUNT_ID
-  require_var CLOUDFLARE_API_TOKEN
   require_var R2_BUCKET_NAME
+
+  if [[ -z "${CLOUDFLARE_API_TOKEN:-}" ]]; then
+    log "Checking R2 bucket with wrangler: ${R2_BUCKET_NAME}"
+    if wrangler_cmd r2 bucket info "$R2_BUCKET_NAME" >/dev/null 2>&1; then
+      log "R2 bucket already exists: ${R2_BUCKET_NAME}"
+      return
+    fi
+
+    log "Creating R2 bucket with wrangler: ${R2_BUCKET_NAME}"
+    wrangler_cmd r2 bucket create "$R2_BUCKET_NAME"
+    return
+  fi
 
   local get_path="/accounts/${CLOUDFLARE_ACCOUNT_ID}/r2/buckets/${R2_BUCKET_NAME}"
   if cf_api GET "$get_path" | cf_success; then
@@ -74,8 +114,17 @@ ensure_r2_bucket() {
 }
 
 attach_r2_custom_domain() {
-  [[ -n "${R2_CUSTOM_DOMAIN:-}" ]] || return
+  [[ -n "${R2_CUSTOM_DOMAIN:-}" ]] || return 0
   require_var CLOUDFLARE_ZONE_ID
+
+  if [[ -z "${CLOUDFLARE_API_TOKEN:-}" ]]; then
+    log "Attaching R2 custom domain with wrangler: ${R2_CUSTOM_DOMAIN}"
+    wrangler_cmd r2 bucket domain add "$R2_BUCKET_NAME" \
+      --domain "$R2_CUSTOM_DOMAIN" \
+      --zone-id "$CLOUDFLARE_ZONE_ID" \
+      --force || true
+    return
+  fi
 
   log "Attaching R2 custom domain: ${R2_CUSTOM_DOMAIN}"
   local body response
@@ -100,8 +149,16 @@ attach_r2_custom_domain() {
 }
 
 enable_r2_managed_domain() {
-  [[ "${R2_ENABLE_MANAGED_DOMAIN:-false}" == "true" ]] || return
-  [[ -z "${R2_CUSTOM_DOMAIN:-}" ]] || return
+  [[ "${R2_ENABLE_MANAGED_DOMAIN:-false}" == "true" ]] || return 0
+  [[ -z "${R2_CUSTOM_DOMAIN:-}" ]] || return 0
+
+  if [[ -z "${CLOUDFLARE_API_TOKEN:-}" ]]; then
+    log "Enabling public r2.dev URL with wrangler"
+    wrangler_cmd r2 bucket dev-url enable "$R2_BUCKET_NAME" --force >/dev/null
+    PODSYNC_PUBLIC_BASE_URL="$(wrangler_cmd r2 bucket dev-url get "$R2_BUCKET_NAME" | grep -Eo "https://[^'[:space:]]+\\.r2\\.dev" | head -1)"
+    [[ -n "$PODSYNC_PUBLIC_BASE_URL" ]] || die "enabled r2.dev URL but could not parse the URL from wrangler output"
+    return
+  fi
 
   log "Enabling public r2.dev URL for bucket"
   local body response domain
@@ -145,6 +202,61 @@ resolve_public_base_url() {
   fi
 
   die "set PODSYNC_PUBLIC_BASE_URL, or set R2_CUSTOM_DOMAIN, or set R2_ENABLE_MANAGED_DOMAIN=true"
+}
+
+ensure_project_billing() {
+  local billing_enabled
+  billing_enabled="$(gcloud billing projects describe "$PROJECT_ID" \
+    --format='value(billingEnabled)' 2>/dev/null || true)"
+
+  if [[ "$billing_enabled" == "True" ]]; then
+    return
+  fi
+
+  if [[ -n "${BILLING_ACCOUNT_ID:-}" ]]; then
+    log "Linking project ${PROJECT_ID} to billing account ${BILLING_ACCOUNT_ID}"
+    gcloud billing projects link "$PROJECT_ID" \
+      --billing-account "$BILLING_ACCOUNT_ID" >/dev/null
+    return
+  fi
+
+  die "billing is not enabled for ${PROJECT_ID}; set BILLING_ACCOUNT_ID to an open billing account"
+}
+
+ensure_youtube_api_key() {
+  if [[ -n "${YOUTUBE_API_KEY:-}" ]]; then
+    return
+  fi
+
+  local key_name existing
+  log "Creating or reusing a YouTube Data API key"
+  gcloud services enable \
+    apikeys.googleapis.com \
+    youtube.googleapis.com \
+    --project "$PROJECT_ID" >/dev/null
+
+  existing="$(gcloud services api-keys list \
+    --project "$PROJECT_ID" \
+    --format='json' | jq -r '.[] | select(.displayName=="PodSync YouTube Data API") | .name' | head -1)"
+
+  if [[ -n "$existing" ]]; then
+    key_name="$existing"
+    log "Reusing existing API key: PodSync YouTube Data API"
+  else
+    gcloud services api-keys create \
+      --project "$PROJECT_ID" \
+      --display-name="PodSync YouTube Data API" \
+      --api-target=service=youtube.googleapis.com >/dev/null
+    key_name="$(gcloud services api-keys list \
+      --project "$PROJECT_ID" \
+      --format='json' | jq -r '.[] | select(.displayName=="PodSync YouTube Data API") | .name' | head -1)"
+    log "Created API key: PodSync YouTube Data API"
+  fi
+
+  YOUTUBE_API_KEY="$(gcloud services api-keys get-key-string "$key_name" \
+    --project "$PROJECT_ID" \
+    --format='value(keyString)')"
+  [[ -n "$YOUTUBE_API_KEY" ]] || die "failed to retrieve YouTube API key string"
 }
 
 ensure_secret() {
@@ -231,14 +343,18 @@ main() {
   : "${YOUTUBE_API_KEY_SECRET:=podsync-youtube-api-key}"
   : "${R2_ACCESS_KEY_ID_SECRET:=podsync-r2-access-key-id}"
   : "${R2_SECRET_ACCESS_KEY_SECRET:=podsync-r2-secret-access-key}"
+  : "${YOUTUBE_COOKIES_SECRET:=podsync-youtube-cookies-b64}"
 
   require_var PROJECT_ID
   require_var PODSYNC_FEED_ID
   require_var PODSYNC_FEED_URL
+
+  discover_cloudflare_account_id
   require_var CLOUDFLARE_ACCOUNT_ID
   require_var R2_BUCKET_NAME
 
   gcloud config set project "$PROJECT_ID" >/dev/null
+  ensure_project_billing
 
   ensure_r2_bucket
   attach_r2_custom_domain
@@ -264,13 +380,32 @@ main() {
       --display-name "PodSync Cloud Run Job" >/dev/null
   fi
 
+  ensure_youtube_api_key
+
   ensure_secret "$YOUTUBE_API_KEY_SECRET" "${YOUTUBE_API_KEY:-}" "YOUTUBE_API_KEY"
   ensure_secret "$R2_ACCESS_KEY_ID_SECRET" "${R2_ACCESS_KEY_ID:-}" "R2_ACCESS_KEY_ID"
   ensure_secret "$R2_SECRET_ACCESS_KEY_SECRET" "${R2_SECRET_ACCESS_KEY:-}" "R2_SECRET_ACCESS_KEY"
 
+  if [[ -n "${YOUTUBE_COOKIES_FILE:-}" ]]; then
+    [[ -f "$YOUTUBE_COOKIES_FILE" ]] || die "YOUTUBE_COOKIES_FILE does not exist: ${YOUTUBE_COOKIES_FILE}"
+    YOUTUBE_COOKIES_B64="$(base64 < "$YOUTUBE_COOKIES_FILE" | tr -d '\n')"
+  fi
+
+  local secrets_arg="PODSYNC_YOUTUBE_API_KEY=${YOUTUBE_API_KEY_SECRET}:latest,AWS_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID_SECRET}:latest,AWS_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY_SECRET}:latest"
+  if [[ -n "${YOUTUBE_COOKIES_B64:-}" ]]; then
+    ensure_secret "$YOUTUBE_COOKIES_SECRET" "$YOUTUBE_COOKIES_B64" "YOUTUBE_COOKIES_B64"
+    secrets_arg="${secrets_arg},PODSYNC_YOUTUBE_COOKIES_B64=${YOUTUBE_COOKIES_SECRET}:latest"
+  elif gcloud secrets describe "$YOUTUBE_COOKIES_SECRET" --project "$PROJECT_ID" >/dev/null 2>&1; then
+    log "Using existing Secret Manager secret: ${YOUTUBE_COOKIES_SECRET}"
+    secrets_arg="${secrets_arg},PODSYNC_YOUTUBE_COOKIES_B64=${YOUTUBE_COOKIES_SECRET}:latest"
+  fi
+
   grant_secret_access "$YOUTUBE_API_KEY_SECRET"
   grant_secret_access "$R2_ACCESS_KEY_ID_SECRET"
   grant_secret_access "$R2_SECRET_ACCESS_KEY_SECRET"
+  if gcloud secrets describe "$YOUTUBE_COOKIES_SECRET" --project "$PROJECT_ID" >/dev/null 2>&1; then
+    grant_secret_access "$YOUTUBE_COOKIES_SECRET"
+  fi
 
   if ! gcloud artifacts repositories describe "$ARTIFACT_REGISTRY_REPO" \
     --project "$PROJECT_ID" \
@@ -308,7 +443,7 @@ main() {
     --cpu 2 \
     --memory 2Gi \
     --env-vars-file "$ENV_FILE" \
-    --set-secrets "PODSYNC_YOUTUBE_API_KEY=${YOUTUBE_API_KEY_SECRET}:latest,AWS_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID_SECRET}:latest,AWS_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY_SECRET}:latest"
+    --set-secrets "$secrets_arg"
 
   gcloud run jobs add-iam-policy-binding "$JOB_NAME" \
     --project "$PROJECT_ID" \

@@ -34,6 +34,7 @@ cp .env.example .env
 
 ```bash
 PROJECT_ID="your-gcp-project-id"
+BILLING_ACCOUNT_ID="your-open-billing-account-id"
 PODSYNC_FEED_ID="youtube"
 PODSYNC_FEED_URL="https://www.youtube.com/channel/CHANNEL_ID"
 YOUTUBE_API_KEY="..."
@@ -46,6 +47,10 @@ R2_SECRET_ACCESS_KEY="..."
 ```
 
 本番では `R2_CUSTOM_DOMAIN` と `CLOUDFLARE_ZONE_ID` を設定してください。カスタムドメインなしで試す場合だけ、`R2_ENABLE_MANAGED_DOMAIN="true"` にすると Cloudflare の `r2.dev` 公開 URL を使います。
+
+`YOUTUBE_API_KEY` が空の場合、`scripts/deploy.sh` は `PROJECT_ID` の中に `PodSync YouTube Data API` という API key を作成または再利用し、YouTube Data API v3 のみに制限して Secret Manager に保存します。
+
+Cloud Run / Cloud Build / Secret Manager を有効化するには GCP project の billing が有効である必要があります。billing が未有効の場合、`BILLING_ACCOUNT_ID` を設定していると `scripts/deploy.sh` がその billing account に project を紐づけます。
 
 `R2_PREFIX` を使う場合、`PODSYNC_PUBLIC_BASE_URL` を手動指定するときは prefix まで含めてください。例:
 

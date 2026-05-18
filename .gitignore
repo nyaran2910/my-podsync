@@ -6,5 +6,6 @@ db/
 data/
 tmp/
 .tmp/
+.wrangler/
 
 .DS_Store
